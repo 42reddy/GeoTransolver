@@ -123,22 +123,29 @@ def _is_meta(name: str) -> bool:
     return Path(name).suffix.lower() in META_EXTS
 
 
+def _extract_case_id(name: str) -> str:
+    m = re.search(r'(case_\d+)', name, re.IGNORECASE)
+    if m:
+        return m.group(1).lower()
+    return Path(name).stem
+
+
 def _group_cases(names):
     """One case per mesh file (this archive stores all meshes together in a
     shared folder, e.g. train/vtk/case_0001.vtk -- NOT one subfolder per
     case), paired with a metadata file of the same stem regardless of which
     folder it lives in (e.g. train/meta/case_0001.json)."""
     names = list(names)
-    meta_by_stem = {}
+    meta_by_case = {}
     for n in names:
         if not n.endswith("/") and _is_meta(n):
-            meta_by_stem.setdefault(Path(n).stem, n)
+            meta_by_case.setdefault(_extract_case_id(n), n)
     cases = []
     for n in names:
         if n.endswith("/") or not _is_mesh(n):
             continue
-        stem = Path(n).stem
-        cases.append({"case_id": stem, "mesh": n, "meta": meta_by_stem.get(stem)})
+        cid = _extract_case_id(n)
+        cases.append({"case_id": cid, "mesh": n, "meta": meta_by_case.get(cid)})
     return cases
 
 
@@ -314,7 +321,10 @@ def _build_cache_zip(archive: Path, cache_dir: Path, num_points, seed,
             # tmp dir (raw mesh/meta for this case) is deleted on context exit here
             tracker.ok()
             manifest.append(case["case_id"])
-            global_feat_keys, const_keys = gkeys, ckeys
+            if global_feat_keys is None and gkeys:
+                global_feat_keys = gkeys
+            if const_keys is None and ckeys:
+                const_keys = ckeys
             if i % 50 == 0:
                 print(f"  [{i}/{len(cases)}] {case['case_id']}: fields={field_names} "
                       f"condition={gkeys} constants={ckeys}")
@@ -340,12 +350,12 @@ def _build_cache_targz(archive: Path, cache_dir: Path, num_points, seed,
     manifest = []
     tracker = _ConsecutiveFailureTracker()
 
-    meta_by_stem = {}  # stem -> (suffix, bytes)
+    meta_by_stem = {}  # case_id -> (suffix, bytes)
     with tarfile.open(archive, mode="r|gz") as tf:
         for member in tf:
             if member.isfile() and _is_meta(member.name):
                 with tf.extractfile(member) as src:
-                    meta_by_stem.setdefault(Path(member.name).stem,
+                    meta_by_stem.setdefault(_extract_case_id(member.name),
                                              (Path(member.name).suffix, src.read()))
 
     tmp_root = Path(tempfile.mkdtemp(prefix="blendednet_targz_"))
@@ -370,7 +380,10 @@ def _build_cache_targz(archive: Path, cache_dir: Path, num_points, seed,
                         case_id, mesh_path, meta_path, global_feat_keys, const_keys,
                         fields, num_points, rng, cache_dir)
                     manifest.append(case_id)
-                    global_feat_keys, const_keys = gkeys, ckeys
+                    if global_feat_keys is None and gkeys:
+                        global_feat_keys = gkeys
+                    if const_keys is None and ckeys:
+                        const_keys = ckeys
                     tracker.ok()
                     if i % 50 == 0:
                         print(f"  [{i}] {case_id}: fields={field_names} "
@@ -401,8 +414,8 @@ def build_cache(raw_dir: Path, cache_dir: Path, num_points: int, seed: int,
     (cache_dir / "manifest.json").write_text(json.dumps({
         "case_ids": manifest,
         "num_points": num_points,
-        "global_feat_keys": global_feat_keys,
-        "const_keys": const_keys,
+        "global_feat_keys": global_feat_keys or [],
+        "const_keys": const_keys or [],
     }, indent=2))
     print(f"Cached {len(manifest)} cases -> {cache_dir}")
 
