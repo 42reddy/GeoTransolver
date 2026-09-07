@@ -16,13 +16,11 @@ cache stores a fixed-N surface point cloud per case:
     constants  (K,)    per-case aero coefficients C1/C3/... (may be empty)
 
 Unlike ShapeNet-Car, every cached point is a real surface sample, so the
-field loss is unmasked MSE. If the cache actually has a condition vector
-and/or constant targets, they are wired into GeoTransolver (global
-context token + constants head) and included in the loss. This packed
-cache currently has C=0 and K=0 (no metadata keys were stored), so the
-model is built with cond_dim=None and num_constants=None -- geometry
-cross-attention only, field head only -- until you rebuild the cache with
-those keys populated.
+field loss is unmasked MSE. `condition` (flight condition + geometry shape
+params, 15-dim) and `constants` (CD/CL/CMy) come from blendednet_dataset.py
+and are wired into GeoTransolver as a global context token + constants
+head, included in the loss (cond_dim/num_constants fall back to None only
+if a cache built without them is used).
 
 The packed archive extracts to cache_blendednet/ (manifest.json + one
 .npz per case). First run unpacks BLENDEDNET_CACHE_ARCHIVE into
