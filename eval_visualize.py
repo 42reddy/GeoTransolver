@@ -69,11 +69,6 @@ headlessly everywhere (Kaggle, Colab, CI) with no virtual framebuffer or
 GPU context required, which is what makes this "simple and reliable"
 compared to a full VTK render pipeline.
 
---------------------------------------------------------------------------
-Usage
---------------------------------------------------------------------------
-No CLI flags -- edit the PARAMS block below, then run this file (IDE run
-button or `python eval_visualize.py`). Paths come from config.py.
 """
 
 import json

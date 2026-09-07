@@ -3,9 +3,6 @@ Train GeoTransolver (geotransolver/geotransolver.py) to predict the
 converged surface CFD field on BlendedNet, using the cache built by
 blendednet_dataset.py (packed as blendednet_cache.tar.gz).
 
---------------------------------------------------------------------------
-Task recap
---------------------------------------------------------------------------
 Each BlendedNet case is one BWB geometry at one flight condition. The
 cache stores a fixed-N surface point cloud per case:
 
@@ -15,23 +12,6 @@ cache stores a fixed-N surface point cloud per case:
     target     (N, F)  converged surface fields (Cp, Cfx, Cfy, Cfz)
     constants  (K,)    per-case aero coefficients C1/C3/... (may be empty)
 
-Unlike ShapeNet-Car, every cached point is a real surface sample, so the
-field loss is unmasked MSE. `condition` (flight condition + geometry shape
-params, 15-dim) and `constants` (CD/CL/CMy) come from blendednet_dataset.py
-and are wired into GeoTransolver as a global context token + constants
-head, included in the loss (cond_dim/num_constants fall back to None only
-if a cache built without them is used).
-
-The packed archive extracts to cache_blendednet/ (manifest.json + one
-.npz per case). First run unpacks BLENDEDNET_CACHE_ARCHIVE into
-BLENDEDNET_CACHE_DIR's parent if the extracted manifest is missing.
-
---------------------------------------------------------------------------
-Usage
---------------------------------------------------------------------------
-No CLI flags -- edit the PARAMS block below directly, then run this file
-(IDE run button or `python train_blendednet.py`). Data/checkpoint paths
-come from config.py.
 """
 
 import json
@@ -49,10 +29,8 @@ from blendednet_dataset import BlendedNetDataset
 from config import BLENDEDNET_CACHE_ARCHIVE, BLENDEDNET_CACHE_DIR, BLENDEDNET_CKPT_DIR
 from geotransolver import GeoTransolver
 
+# Params
 
-# ==========================================================================
-# Params -- edit these directly, no CLI flags
-# ==========================================================================
 RESUME = None          # Path to a checkpoint .pt to resume from, or None
 
 # optimization
@@ -63,7 +41,7 @@ WEIGHT_DECAY = 1e-4
 WARMUP_FRAC = 0.05
 GRAD_CLIP = 1.0
 VAL_FRACTION = 0.1     # carved out of the non-test pool
-TEST_FRACTION = 0.1    # held-out from all case_ids (manifest has no official split)
+TEST_FRACTION = 0.1    # held-out from all case_ids
 NUM_WORKERS = 2
 AMP = True
 SEED = 0
@@ -83,9 +61,6 @@ LOCAL_HIDDEN = 32
 
 
 
-# --------------------------------------------------------------------------
-# Cache: unpack blendednet_cache.tar.gz once if the extracted dir is missing
-# --------------------------------------------------------------------------
 def ensure_cache(cache_dir: Path, archive: Path):
     if (cache_dir / "manifest.json").exists():
         return cache_dir
@@ -139,12 +114,7 @@ def make_lr_lambda(total_steps: int, warmup_steps: int):
 # --------------------------------------------------------------------------
 def run_epoch(model, loader, device, optimizer=None, amp=False, grad_clip=1.0,
               pbar=None, phase="", const_weight=1.0):
-    """pbar, if given, is a single tqdm bar (shared across train+val for the
-    epoch) that gets ticked one step per batch.
 
-    Autocast uses bf16 (not fp16): bf16 has the same exponent range as
-    fp32, so it can't overflow to inf the way fp16 can with a model this
-    size, which removes the need for a GradScaler."""
     train = optimizer is not None
     model.train(mode=train)
     total_loss, total_items = 0.0, 0

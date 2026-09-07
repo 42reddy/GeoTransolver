@@ -1,17 +1,3 @@
-"""
-Pull a committed Kaggle notebook's output (the checkpoint zip) down to this
-machine via kagglehub. Requires Kaggle API credentials at ~/.kaggle/kaggle.json
-(already present if `kaggle` CLI / kagglehub has been used before on this
-machine).
-
---------------------------------------------------------------------------
-Usage
---------------------------------------------------------------------------
-No CLI flags -- edit the PARAMS block below (NOTEBOOK slug + the output
-filename Kaggle listed, usually visible in the notebook's Output tab after
-a committed "Save & Run All"), then run this file.
-"""
-
 import zipfile
 from pathlib import Path
 

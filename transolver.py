@@ -1,10 +1,10 @@
 """
-Transolver for point-cloud / unstructured-mesh PDE surrogates.
+Transolver for point cloud / unstructured mesh PDE surrogates.
 Reference: Wu et al., "Transolver: A Fast Transformer Solver for PDEs on
 General Geometries", ICML 2024. Architecture ported from the official
 thuml/Transolver implementation; adapted here to take plain (B, N, C)
-batched tensors (pos, features) instead of the original's single-instance
-PyG-style data object, so it plugs directly into shapenet_car_dataset.py /
+batched tensors (pos, features) instead of the original's single instance
+PyG style data object, so it plugs directly into shapenet_car_dataset.py /
 train.py, and to always fold `features` (sdf/normal/etc.) into the input
 instead of silently dropping them.
 """

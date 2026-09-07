@@ -3,9 +3,6 @@ Train GeoTransolver (geotransolver/geotransolver.py) to predict the
 converged CFD field on the ShapeNet-Car dataset, using the cache built by
 shapenet_car_dataset.py.
 
---------------------------------------------------------------------------
-Task recap
---------------------------------------------------------------------------
 ShapeNet-Car has a single shared inlet flow condition across all cases
 (only geometry varies), so there is no per-case condition vector to feed
 GeoTransolver's global context token: the model is built with
@@ -34,12 +31,6 @@ Model size is read from CLI flags with "sufficiently large" defaults
 (dim=512, depth=12, heads=8, dim_head=64, num_slices=64) -- about 45-50M
 parameters, printed at startup so you can judge it against your GPU.
 
---------------------------------------------------------------------------
-Usage
---------------------------------------------------------------------------
-No CLI flags -- edit the PARAMS block below directly, then run this file
-(IDE run button or `python train.py`). Data/checkpoint paths come from
-config.py (edit that file to switch between local and Kaggle).
 """
 
 import json
@@ -58,7 +49,7 @@ from geotransolver import GeoTransolver
 
 
 # ==========================================================================
-# Params -- edit these directly, no CLI flags
+# Params
 # ==========================================================================
 RESUME = None          # Path to a checkpoint .pt to resume from, or None
 

@@ -1,11 +1,7 @@
 """
-Download the BlendedNet / BlendedNet++ blended-wing-body (BWB) aircraft
+Download the BlendedNet / BlendedNet++ blended wing body (BWB) aircraft
 aerodynamics datasets from Harvard Dataverse.
 
-Usage:
-No CLI flags -- edit the PARAMS block below main() directly, then run this
-file (IDE run button or `python download_blendednet.py`). Set DATASET to
-"blendednet" or "blendednet++".
 """
 
 import shutil
@@ -62,9 +58,6 @@ def download_file(
     tmp = dest.with_suffix(dest.suffix + ".part")
     url = DATAVERSE_FILE_URL.format(file_id=file_id)
 
-    # Large Dataverse/S3 files routinely trip a read timeout mid-stream even
-    # on a healthy connection. Retry the request, resuming via Range from
-    # however much of tmp is already on disk, instead of failing outright.
     for attempt in range(1, max_retries + 1):
         resume_from = tmp.stat().st_size if tmp.exists() else 0
         headers = dict(REQUEST_HEADERS)
@@ -112,8 +105,6 @@ def download_file(
         if total and final_size != total:
             raise IOError(
                 f"{dest.name}: incomplete download ({final_size} of {total} bytes). "
-                f"This is usually the disk filling up mid-write -- check `df -h` on the "
-                f"target volume, free up space, then rerun (it will resume from {final_size} bytes)."
             )
         tmp.rename(dest)
         return
@@ -140,28 +131,11 @@ def combine_parts(raw_dir: Path) -> Path:
 
 
 def sanity_check_zip(zip_path: Path) -> None:
-    """Just confirms the central directory is intact (catches a truncated/
-    mid-write file). Deliberately does NOT check every member's CRC --
-    individual corrupt cases (a known issue with this archive) are skipped
-    per-case during processing in blendednet_dataset.py instead of aborting
-    the whole download."""
+
     with zipfile.ZipFile(zip_path) as zf:
         zf.namelist()
 
 
-# ==========================================================================
-# Params -- edit these directly, no CLI flags. OUT_DIR comes from
-# BLENDEDNET_RAW_DIR in config.py -- edit config.py to switch between local
-# and Kaggle, not this file.
-#
-# This script only downloads the archive(s) -- it does NOT extract them to
-# disk. blendednet_dataset.py streams cases straight out of the archive
-# (one case at a time: extract -> process into the cache -> delete the raw
-# case files) so the full unpacked dataset never has to fit on disk at
-# once, and a corrupt individual case (this archive has a few) just gets
-# skipped instead of aborting everything. Run this script, then run
-# blendednet_dataset.py.
-# ==========================================================================
 DATASET = "blendednet"    # "blendednet" or "blendednet++"
 OUT_DIR = BLENDEDNET_RAW_DIR
 

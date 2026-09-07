@@ -3,59 +3,6 @@ Turn the BlendedNet CFD archive into fixed-size point clouds and expose them
 as a torch Dataset whose tensors plug into GeoTransolver.forward(pos,
 geometry, condition).
 
---------------------------------------------------------------------------
-The physics, intuitively
---------------------------------------------------------------------------
-Each case is one Blended-Wing-Body (BWB) aircraft *shape* flown at one
-*flight condition*, solved to a converged steady-state RANS solution
-(NASA FUN3D, Spalart-Allmaras turbulence model). Many cases reuse the same
-shape at different flight conditions -- shape and flight condition vary
-independently.
-
-What we predict, per surface point:
-    cp                  pressure coefficient
-    cf_x, cf_y, cf_z    skin-friction coefficient vector
-This is the full distributed surface field, not just a handful of
-summary numbers. Alongside it we also regress the three integrated
-force/moment coefficients CD, CL, CMy (about the nose, ref. length/area
-= 1 m / 1 m^2) as a secondary "constants" head -- these are literally
-surface integrals of cp/cf, so predicting them from the same pooled
-point features is a natural auxiliary target, not the main task.
-
-What we feed in, per surface point:
-    pos       (x, y, z)            surface coordinates
-    geometry  (nx, ny, nz)         surface normal
-and once per case (a single global condition vector -- shape doesn't
-vary point-to-point the way an airfoil profile would, it's fixed for
-the whole aircraft):
-    flight condition (5): altitude, Reynolds number, Mach, angle of
-        attack, sideslip
-    geometry parameters (10): the BWB's planform shape numbers (spans,
-        chords, sweeps -- see geom_params.ini) for the specific airframe
-        this case flies
-Both halves matter for reasons the point cloud can't supply on its own:
-flight condition obviously isn't encoded in the mesh at all, and `pos` is
-recentered and rescaled to a unit sphere per case (see BlendedNetDataset),
-which throws away the geometry's absolute size -- so without this
-condition vector the model can't even tell a big BWB from a small one,
-let alone what it's doing aerodynamically.
-
---------------------------------------------------------------------------
-Archive layout (verified directly against the real Dataverse zip)
---------------------------------------------------------------------------
-    {split}/vtk/case_XXXX.vtk   surface mesh; point_data arrays cp, cf_x,
-                                cf_y, cf_z (no normals -- computed here)
-    {split}/case_data.dat       ONE shared table for the whole split:
-                                "# case_name geom_name alt_kft Re M_inf
-                                alpha_deg beta_deg CD CL CMy"
-    {split}/geom_params.ini     ONE shared file: one [geom_XXX] section per
-                                *geometry* (not per case), giving B1-3/
-                                C1-4/S1-3 in mm (vtk coordinates are in m)
-split is "train" or "test" -- both ship with the archive; case_data.dat's
-geom_name column is how a case's flight-condition row is joined to its
-geometry's shape-parameter section.
-
-Requires: pyvista (`pip install pyvista`) for VTK I/O.
 """
 
 import configparser
