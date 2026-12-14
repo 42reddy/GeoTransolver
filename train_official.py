@@ -19,9 +19,12 @@ def build_model():
                       dim_head=32, num_slices=32, mlp_ratio=2, dropout=0.0)
 
 
-def load_split(folder, stats):
+def load_split(folder, stats, limit=None):
+    paths = sorted(folder.glob("*.npz"))[:limit]
     cases = []
-    for path in sorted(folder.glob("*.npz")):
+    for i, path in enumerate(paths):
+        if i % 25 == 0:
+            print(f"loading {folder.name} {i}/{len(paths)}", flush=True)
         d = dict(np.load(path))
         d["x"] = torch.from_numpy((d["x"] - stats["x_mean"]) / (stats["x_std"] + 1e-8))
         d["y"] = torch.from_numpy((d["y"] - stats["y_mean"]) / (stats["y_std"] + 1e-8))
@@ -89,6 +92,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("data/official"))
     parser.add_argument("--out", type=Path, default=Path("checkpoints/official"))
+    parser.add_argument("--epochs", type=int, default=EPOCHS)
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--evaluate", action="store_true")
     parser.add_argument("--amp", action="store_true")
@@ -106,10 +110,11 @@ def main():
         report(evaluate(model, load_split(args.data / "test", stats), stats, device))
         return
 
-    train = load_split(args.data / "train", stats)
+    train_count = len(list((args.data / "train").glob("*.npz")))
+    train = load_split(args.data / "train", stats, limit=55 if args.benchmark else None)
     optimizer = torch.optim.Adam(model.parameters(), lr=LR)
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer, max_lr=LR, total_steps=(len(train) + 1) * EPOCHS, final_div_factor=1000.0)
+        optimizer, max_lr=LR, total_steps=(train_count + 1) * args.epochs, final_div_factor=1000.0)
     amp = args.amp and device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
 
@@ -127,19 +132,23 @@ def main():
 
     if args.benchmark:
         model.train()
+        print("timing 55 steps", flush=True)
         for case in train[:5]:
             step(case)
         if device.type == "cuda":
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
         start = time.time()
-        for case in train[5:55]:
-            step(case)
+        for i, case in enumerate(train[5:55]):
+            loss = step(case)
+            if i % 10 == 0:
+                print(f"step {i + 5}/55", flush=True)
         if device.type == "cuda":
             torch.cuda.synchronize()
         seconds = (time.time() - start) / 50
-        print(f"{seconds:.3f} s/step  {seconds * len(train) / 60:.1f} min/epoch  "
-              f"{seconds * len(train) * EPOCHS / 3600:.1f} h for {EPOCHS} epochs")
+        print(f"last loss {loss.item():.4f}  loss scale {scaler.get_scale():.0f}")
+        print(f"{seconds:.3f} s/step  {seconds * train_count / 60:.1f} min/epoch  "
+              f"{seconds * train_count * args.epochs / 3600:.1f} h for {args.epochs} epochs")
         if device.type == "cuda":
             print(f"peak GPU memory {torch.cuda.max_memory_allocated() / 1e9:.2f} GB")
         return
@@ -156,7 +165,7 @@ def main():
         first = state["epoch"] + 1
         print(f"resuming at epoch {first}")
 
-    for epoch in range(first, EPOCHS):
+    for epoch in range(first, args.epochs):
         model.train()
         start = time.time()
         order = np.random.default_rng([SEED, epoch]).permutation(len(train))
@@ -166,7 +175,7 @@ def main():
         torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                         scheduler=scheduler.state_dict(), scaler=scaler.state_dict(), epoch=epoch), temporary)
         temporary.replace(last)
-        if (epoch + 1) % 10 == 0 or epoch == EPOCHS - 1:
+        if (epoch + 1) % 10 == 0 or epoch == args.epochs - 1:
             report(evaluate(model, test, stats, device))
 
 

@@ -6,3 +6,16 @@ data/
 checkpoints/
 webapp/assets/
 hf_space/
+
+# large archives, weights and arrays
+*.zip
+*.tar.gz
+*.pt
+*.pth
+*.ckpt
+*.npy
+*.h5
+*.vtk
+*.vtp
+*.vtu
+*.stl

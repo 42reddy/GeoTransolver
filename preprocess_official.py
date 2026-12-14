@@ -1,3 +1,4 @@
+import argparse
 from pathlib import Path
 
 import numpy as np
@@ -109,11 +110,18 @@ class Stats:
 
 
 def main():
-    (OUT / "train").mkdir(parents=True, exist_ok=True)
-    (OUT / "test").mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--raw", type=Path, default=RAW)
+    parser.add_argument("--out", type=Path, default=OUT)
+    args = parser.parse_args()
+    RAW_DIR, OUT_DIR = args.raw, args.out
+    (OUT_DIR / "train").mkdir(parents=True, exist_ok=True)
+    (OUT_DIR / "test").mkdir(parents=True, exist_ok=True)
     folders = sorted(
-        p.parent for p in RAW.glob("param*/*/quadpress_smpl.vtk") if (p.parent / "hexvelo_smpl.vtk").exists()
+        p.parent for p in RAW_DIR.glob("param*/*/quadpress_smpl.vtk") if (p.parent / "hexvelo_smpl.vtk").exists()
     )
+    if not folders:
+        raise SystemExit(f"no param*/<case>/*.vtk files under {RAW_DIR}")
     x_stats, y_stats = Stats(), Stats()
     for i, folder in enumerate(folders):
         fold = folder.parent.name
@@ -126,13 +134,13 @@ def main():
             split = "train"
             x_stats.add(x)
             y_stats.add(y)
-        np.savez(OUT / split / f"{fold}_{folder.name}.npz", x=x, y=y, surf=surf, **extra)
+        np.savez(OUT_DIR / split / f"{fold}_{folder.name}.npz", x=x, y=y, surf=surf, **extra)
         if i % 50 == 0:
             print(f"{i}/{len(folders)}", flush=True)
     x_mean, x_std = x_stats.result()
     y_mean, y_std = y_stats.result()
-    np.savez(OUT / "stats.npz", x_mean=x_mean, x_std=x_std, y_mean=y_mean, y_std=y_std)
-    print("train", len(list((OUT / "train").glob("*.npz"))), "test", len(list((OUT / "test").glob("*.npz"))))
+    np.savez(OUT_DIR / "stats.npz", x_mean=x_mean, x_std=x_std, y_mean=y_mean, y_std=y_std)
+    print("train", len(list((OUT_DIR / "train").glob("*.npz"))), "test", len(list((OUT_DIR / "test").glob("*.npz"))))
 
 
 if __name__ == "__main__":
