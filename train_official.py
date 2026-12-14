@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from scipy.stats import spearmanr
+from tqdm.auto import tqdm
 
 from transolver import Transolver
 
@@ -167,10 +168,12 @@ def main():
 
     for epoch in range(first, args.epochs):
         model.train()
-        start = time.time()
         order = np.random.default_rng([SEED, epoch]).permutation(len(train))
-        total = sum(step(train[i]) for i in order)
-        print(f"epoch {epoch}  loss {total.item() / len(train):.5f}  {time.time() - start:.0f} s", flush=True)
+        total = 0.0
+        with tqdm(order, desc=f"epoch {epoch}", leave=True) as pbar:
+            for count, i in enumerate(pbar, 1):
+                total += step(train[i]).item()
+                pbar.set_postfix(loss=f"{total / count:.5f}", refresh=False)
         temporary = last.with_suffix(".tmp")
         torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                         scheduler=scheduler.state_dict(), scaler=scaler.state_dict(), epoch=epoch), temporary)
