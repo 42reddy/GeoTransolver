@@ -46,7 +46,6 @@ EPOCHS = 200
 LR = 1e-3
 BATCH_SIZE = 8
 SEED = 0
-TEST_FRACTION = 0.1
 CONST_LOSS_WEIGHT = 1.0   # only used when the cache has constant targets
 NUM_WORKERS = 2
 EVAL_EVERY = 10
@@ -104,23 +103,18 @@ def _extract(archive: Path, work_dir: Path) -> Path:
 # Data
 # --------------------------------------------------------------------------
 def make_datasets(cache_dir: Path, out_dir: Path):
+    """Archive train/test split + train-split stats, both written into the cache
+    by blendednet_dataset.py (same as the ShapeNet-Car param0 test fold)."""
     manifest = json.loads((cache_dir / "manifest.json").read_text())
-    ids = list(manifest["case_ids"])
-    np.random.default_rng(SEED).shuffle(ids)
-    n_test = max(1, int(len(ids) * TEST_FRACTION))
-    test_ids, train_ids = ids[:n_test], ids[n_test:]
-
-    stats_path = out_dir / "norm_stats.npz"
-    if stats_path.exists():
-        stats = dict(np.load(stats_path))
-    else:
-        print(f"computing normalization stats over {len(train_ids)} train cases", flush=True)
-        stats = BlendedNetDataset(cache_dir, case_ids=train_ids).stats
-        np.savez(stats_path, **stats)
-    train = BlendedNetDataset(cache_dir, case_ids=train_ids, stats=stats)
-    test = BlendedNetDataset(cache_dir, case_ids=test_ids, stats=stats)
-    print(f"data: train={len(train)} test={len(test)} num_points={manifest.get('num_points')}", flush=True)
-    return train, test, stats
+    if not manifest.get("train_ids") or not manifest.get("test_ids"):
+        raise SystemExit(f"{cache_dir}/manifest.json has no train_ids/test_ids -- this is an old cache; "
+                         f"rebuild it with blendednet_dataset.py")
+    train = BlendedNetDataset(cache_dir, case_ids=manifest["train_ids"])      # stats: cache stats.npz
+    test = BlendedNetDataset(cache_dir, case_ids=manifest["test_ids"], stats=train.stats)
+    np.savez(out_dir / "norm_stats.npz", **train.stats)
+    print(f"data: train={len(train)} test={len(test)} num_points={manifest.get('num_points')}\n"
+          f"  condition={manifest['global_feat_keys']}\n  constants={manifest['const_keys']}", flush=True)
+    return train, test, train.stats
 
 
 def make_loader(ds, batch_size, shuffle, device):

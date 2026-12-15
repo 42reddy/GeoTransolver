@@ -71,6 +71,45 @@ def load_condition_lookup(read_text) -> dict[str, tuple[dict, dict]]:
 
 
 # --------------------------------------------------------------------------
+# Normalization stats: streamed sums, so they can be accumulated while the
+# cache is being built (no second pass over the files) or over a case list.
+# Per-point stats for geometry/target, per-case stats for condition/constants.
+# --------------------------------------------------------------------------
+STD_FLOOR = 1e-6   # columns with ~zero variance (e.g. a constant beta_deg) get std=1, not 1e-8
+
+
+class StatsAccumulator:
+    def __init__(self):
+        self.n_cases = self.n_points = 0
+        self.s = {}
+
+    def _add(self, name, x):
+        x = np.asarray(x, dtype=np.float64).reshape(-1, x.shape[-1]) if x.ndim > 1 else \
+            np.asarray(x, dtype=np.float64).reshape(1, -1)
+        acc = self.s.setdefault(name, [np.zeros(x.shape[-1]), np.zeros(x.shape[-1])])
+        acc[0] += x.sum(0)
+        acc[1] += (x ** 2).sum(0)
+
+    def add(self, condition, geometry, target, constants):
+        self._add("cond", condition)
+        self._add("geom", geometry)
+        self._add("target", target)
+        self._add("const", constants)
+        self.n_cases += 1
+        self.n_points += len(target)
+
+    def result(self) -> dict:
+        out = {}
+        for name, (total, total_sq) in self.s.items():
+            n = self.n_points if name in ("geom", "target") else self.n_cases
+            mean = total / n
+            std = np.sqrt(np.maximum(total_sq / n - mean ** 2, 0.0))
+            std = np.where(std < STD_FLOOR, 1.0, std)
+            out[f"{name}_mean"], out[f"{name}_std"] = mean.astype(np.float32), std.astype(np.float32)
+        return out
+
+
+# --------------------------------------------------------------------------
 # Mesh -> point cloud
 # --------------------------------------------------------------------------
 def load_case_mesh(mesh_path: Path):
@@ -110,8 +149,9 @@ def build_cache(raw_dir: Path, cache_dir: Path, num_points: int, seed: int,
         raise FileNotFoundError(f"{archive} not found -- run download_blendednet.py first.")
 
     rng = np.random.default_rng(seed)
-    manifest = {"case_ids": [], "num_points": num_points,
+    manifest = {"case_ids": [], "train_ids": [], "test_ids": [], "num_points": num_points,
                 "global_feat_keys": list(GLOBAL_FEAT_KEYS), "const_keys": list(CONST_KEYS)}
+    train_stats = StatsAccumulator()   # normalization stats from the archive's train split only
     consecutive_failed = total_failed = 0
 
     with zipfile.ZipFile(archive) as zf:
@@ -134,8 +174,11 @@ def build_cache(raw_dir: Path, cache_dir: Path, num_points: int, seed: int,
                     condition_meta, const_meta = lookup[case_id]
                     condition = np.array([condition_meta[k] for k in GLOBAL_FEAT_KEYS], dtype=np.float32)
                     constants = np.array([const_meta[k] for k in CONST_KEYS], dtype=np.float32)
+                    assert condition.size and constants.size, "empty condition/constants"
                     np.savez_compressed(cache_dir / f"{case_id}.npz", pos=pos, geometry=normals,
                                         condition=condition, target=target, constants=constants)
+                    if split == "train":
+                        train_stats.add(condition, normals, target, constants)
                 except Exception as e:
                     consecutive_failed += 1
                     total_failed += 1
@@ -149,11 +192,14 @@ def build_cache(raw_dir: Path, cache_dir: Path, num_points: int, seed: int,
                     continue
                 consecutive_failed = 0
                 manifest["case_ids"].append(case_id)
+                manifest[f"{split}_ids"].append(case_id)
                 if i % 200 == 0:
                     print(f"  [{i}/{len(mesh_names)}] {case_id}")
 
+    np.savez(cache_dir / "stats.npz", **train_stats.result())
     (cache_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
-    print(f"Cached {len(manifest['case_ids'])} cases ({total_failed} skipped) -> {cache_dir}")
+    print(f"Cached {len(manifest['train_ids'])} train / {len(manifest['test_ids'])} test cases "
+          f"({total_failed} skipped) -> {cache_dir}")
 
     if delete_archive_when_done:
         archive.unlink()
@@ -187,50 +233,51 @@ def inspect(raw_dir: Path, n: int = 3):
 # --------------------------------------------------------------------------
 class BlendedNetDataset(Dataset):
     """Loads cached .npz point clouds, normalizing with stats computed once
-    over `case_ids` (pass the training split's ids when constructing the
-    training set; reuse the same returned `stats` for val/test)."""
+    over the training split (pass `stats` for val/test; the cache's own
+    stats.npz, written at build time from the archive's train split, is the
+    default). Same convention as ShapeNetCarDataset."""
 
     def __init__(self, cache_dir: str | Path, case_ids: list[str] | None = None,
                  stats: dict | None = None):
         self.cache_dir = Path(cache_dir)
-        manifest = json.loads((self.cache_dir / "manifest.json").read_text())
-        self.case_ids = case_ids or manifest["case_ids"]
-        self.stats = stats or self._compute_stats()
+        self.manifest = json.loads((self.cache_dir / "manifest.json").read_text())
+        if not self.manifest.get("global_feat_keys") or not self.manifest.get("const_keys"):
+            raise ValueError(f"{self.cache_dir}: cache has no condition/constants (global_feat_keys="
+                             f"{self.manifest.get('global_feat_keys')}) -- rebuild it with blendednet_dataset.py")
+        self.case_ids = case_ids if case_ids is not None else self.manifest["case_ids"]
+        if stats is None:
+            stats_file = self.cache_dir / "stats.npz"
+            stats = dict(np.load(stats_file)) if stats_file.exists() else self._compute_stats()
+        self.stats = stats
 
     def _compute_stats(self):
-        conditions, targets, constants = [], [], []
+        acc = StatsAccumulator()
         for cid in self.case_ids:
             d = np.load(self.cache_dir / f"{cid}.npz")
-            conditions.append(d["condition"])
-            targets.append(d["target"])
-            constants.append(d["constants"])
-        conditions, targets, constants = np.stack(conditions), np.concatenate(targets), np.stack(constants)
-        return {
-            "cond_mean": conditions.mean(0), "cond_std": conditions.std(0) + 1e-8,
-            "target_mean": targets.mean(0), "target_std": targets.std(0) + 1e-8,
-            "const_mean": constants.mean(0), "const_std": constants.std(0) + 1e-8,
-        }
+            acc.add(d["condition"], d["geometry"], d["target"], d["constants"])
+        return acc.result()
 
     def __len__(self):
         return len(self.case_ids)
 
+    def prepare_inputs(self, pos, geometry, condition):
+        """Raw (N,3) pos, (N,3) normals, (C,) condition -> the normalized model
+        inputs. Shared by __getitem__ and eval/inference so they cannot drift."""
+        pos = np.asarray(pos, dtype=np.float32)
+        pos = pos - pos.mean(0, keepdims=True)          # center per-case
+        scale = np.linalg.norm(pos, axis=-1).max() + 1e-8
+        pos = pos / scale                                # unit-sphere-normalize shape
+        geometry = (geometry - self.stats["geom_mean"]) / self.stats["geom_std"]
+        condition = (condition - self.stats["cond_mean"]) / self.stats["cond_std"]
+        return (pos.astype(np.float32), geometry.astype(np.float32), condition.astype(np.float32))
+
     def __getitem__(self, idx):
         d = np.load(self.cache_dir / f"{self.case_ids[idx]}.npz")
-        pos = d["pos"].astype(np.float32)
-        pos = pos - pos.mean(0, keepdims=True)  # center per-case, shape only
-        pos = pos / (np.linalg.norm(pos, axis=-1).max() + 1e-8)
-
-        geometry = d["geometry"].astype(np.float32)  # unit-norm surface normals, left raw
-        condition = (d["condition"] - self.stats["cond_mean"]) / self.stats["cond_std"]
+        pos, geometry, condition = self.prepare_inputs(d["pos"], d["geometry"], d["condition"])
         target = (d["target"] - self.stats["target_mean"]) / self.stats["target_std"]
         constants = (d["constants"] - self.stats["const_mean"]) / self.stats["const_std"]
-        return (
-            torch.from_numpy(pos),
-            torch.from_numpy(geometry),
-            torch.from_numpy(condition.astype(np.float32)),
-            torch.from_numpy(target.astype(np.float32)),
-            torch.from_numpy(constants.astype(np.float32)),
-        )
+        return tuple(torch.from_numpy(np.asarray(a, dtype=np.float32))
+                     for a in (pos, geometry, condition, target, constants))
 
 
 # ==========================================================================
@@ -241,7 +288,7 @@ NUM_POINTS = 4096
 SEED = 0
 INSPECT = False            # True -> sanity-check discovery heuristics, no processing
 DEMO = False                # True -> skip building the cache, one forward pass through GeoTransolver instead
-DELETE_ARCHIVE_WHEN_DONE = True  # True -> delete the raw archive once every case is cached
+DELETE_ARCHIVE_WHEN_DONE = False  # True -> delete the raw archive once every case is cached
 
 
 def main():
