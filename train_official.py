@@ -94,6 +94,8 @@ def main():
     parser.add_argument("--data", type=Path, default=Path("data/official"))
     parser.add_argument("--out", type=Path, default=Path("checkpoints/official"))
     parser.add_argument("--epochs", type=int, default=EPOCHS)
+    parser.add_argument("--init", type=Path)
+    parser.add_argument("--lr", type=float, default=LR)
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--evaluate", action="store_true")
     parser.add_argument("--amp", action="store_true")
@@ -113,9 +115,9 @@ def main():
 
     train_count = len(list((args.data / "train").glob("*.npz")))
     train = load_split(args.data / "train", stats, limit=55 if args.benchmark else None)
-    optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer, max_lr=LR, total_steps=(train_count + 1) * args.epochs, final_div_factor=1000.0)
+        optimizer, max_lr=args.lr, total_steps=(train_count + 1) * args.epochs, final_div_factor=1000.0)
     amp = args.amp and device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
 
@@ -165,6 +167,9 @@ def main():
         scaler.load_state_dict(state["scaler"])
         first = state["epoch"] + 1
         print(f"resuming at epoch {first}")
+    elif args.init:
+        model.load_state_dict(torch.load(args.init, map_location=device)["model"])
+        print(f"starting from the weights in {args.init}")
 
     for epoch in range(first, args.epochs):
         model.train()

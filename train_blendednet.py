@@ -1,27 +1,37 @@
 """
-Train GeoTransolver (geotransolver/geotransolver.py) to predict the
-converged surface CFD field on BlendedNet, using the cache built by
-blendednet_dataset.py (packed as blendednet_cache.tar.gz).
+Train GeoTransolver on BlendedNet surface CFD, following the same recipe as
+train_official.py: Adam + OneCycleLR stepped per optimizer step (skipped when
+the fp16 GradScaler overflows), automatic resume from last.pt (atomic save),
+held-out test metrics every 10 epochs, small argparse CLI.
 
-Each BlendedNet case is one BWB geometry at one flight condition. The
-cache stores a fixed-N surface point cloud per case:
+Each BlendedNet case is one BWB geometry at one flight condition. The cache
+(built by blendednet_dataset.py) stores a fixed-N surface point cloud per case:
 
     pos        (N, 3)  surface xyz, recentered and scaled in the Dataset
     geometry   (N, 3)  surface normals (GeoTransolver geometry stream)
-    condition  (C,)    per-case geometry/flight metadata (may be empty)
+    condition  (C,)    flight condition + geometry params
     target     (N, F)  converged surface fields (Cp, Cfx, Cfy, Cfz)
-    constants  (K,)    per-case aero coefficients C1/C3/... (may be empty)
+    constants  (K,)    per-case aero coefficients CD / CL / CMy
 
+Kaggle usage (data attached as an input dataset, outputs in /kaggle/working):
+
+    !python train_blendednet.py --amp
+    !python train_blendednet.py --amp --data /kaggle/input/<dataset>   # explicit
+    !python train_blendednet.py --evaluate                              # test metrics only
+
+Re-running the same command resumes from <out>/last.pt.
 """
 
+import argparse
 import json
-import math
 import tarfile
+import time
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+from scipy.stats import spearmanr
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
@@ -29,268 +39,266 @@ from blendednet_dataset import BlendedNetDataset
 from config import BLENDEDNET_CACHE_ARCHIVE, BLENDEDNET_CACHE_DIR, BLENDEDNET_CKPT_DIR
 from geotransolver import GeoTransolver
 
-# Params
+KAGGLE_INPUT = Path("/kaggle/input")
+KAGGLE_WORKING = Path("/kaggle/working")
 
-RESUME = None          # Path to a checkpoint .pt to resume from, or None
-
-# optimization
-EPOCHS = 25
+EPOCHS = 200
+LR = 1e-3
 BATCH_SIZE = 8
-LR = 3e-4
-WEIGHT_DECAY = 1e-4
-WARMUP_FRAC = 0.05
-GRAD_CLIP = 1.0
-VAL_FRACTION = 0.1     # carved out of the non-test pool
-TEST_FRACTION = 0.1    # held-out from all case_ids
-NUM_WORKERS = 2
-AMP = True
 SEED = 0
-CONST_LOSS_WEIGHT = 1.0  # only used when the cache has constant targets
+TEST_FRACTION = 0.1
+CONST_LOSS_WEIGHT = 1.0   # only used when the cache has constant targets
+NUM_WORKERS = 2
+EVAL_EVERY = 10
+FIELD_NAMES = ("cp", "cf_x", "cf_y", "cf_z")
+CONST_NAMES = ("CD", "CL", "CMy")
 
-# model
-DIM = 512
-DEPTH = 12
-HEADS = 8
-DIM_HEAD = 64
-NUM_SLICES = 64
-MLP_RATIO = 4.0
-DROPOUT = 0.05
-LOCAL_RADII = (0.05, 0.25)
-LOCAL_NEIGHBORS = (8, 32)
-LOCAL_HIDDEN = 32
-
-
-
-def ensure_cache(cache_dir: Path, archive: Path):
-    if (cache_dir / "manifest.json").exists():
-        return cache_dir
-    if not archive.exists():
-        raise FileNotFoundError(
-            f"BlendedNet cache not found at {cache_dir} and archive "
-            f"{archive} is missing. Run blendednet_dataset.py first, or "
-            f"place blendednet_cache.tar.gz at that archive path."
-        )
-    dest = cache_dir.parent
-    dest.mkdir(parents=True, exist_ok=True)
-    print(f"extracting {archive} -> {dest} (one-time unpack of the packed cache)")
-    with tarfile.open(archive, "r:gz") as tf:
-        tf.extractall(dest)
-    if not (cache_dir / "manifest.json").exists():
-        raise FileNotFoundError(
-            f"Extracted {archive} into {dest}, but {cache_dir / 'manifest.json'} "
-            f"is still missing -- check the archive's top-level folder name."
-        )
-    return cache_dir
+# model: same size as the Transolver in train_official.py
+MODEL_KWARGS = dict(dim=256, depth=8, heads=8, dim_head=32, num_slices=32,
+                    mlp_ratio=2, dropout=0.0,
+                    local_radii=(0.05, 0.25), local_neighbors=(8, 32), local_hidden=32)
 
 
 # --------------------------------------------------------------------------
-# Loss
+# Locating / unpacking the cache
 # --------------------------------------------------------------------------
-def compute_loss(field_pred, field_target, const_pred, const_target, const_weight: float):
-    """Unmasked field MSE, plus constants MSE when the constants head is on."""
-    field_loss = F.mse_loss(field_pred, field_target)
-    breakdown = {"field_mse": field_loss.item()}
-    if const_pred is None:
-        return field_loss, breakdown
-    const_loss = F.mse_loss(const_pred, const_target)
-    breakdown["const_mse"] = const_loss.item()
-    return field_loss + const_weight * const_loss, breakdown
+def find_cache(data: Path | None, work_dir: Path) -> Path:
+    """Return a directory containing manifest.json + the case .npz files.
+
+    `data` may be that directory, a parent of it (searched recursively, e.g.
+    /kaggle/input/<dataset>), or a .tar.gz of it (extracted into work_dir,
+    since /kaggle/input is read-only). With no `data`, look under
+    /kaggle/input, then fall back to the paths in config.py.
+    """
+    candidates = [data] if data else [KAGGLE_INPUT, BLENDEDNET_CACHE_DIR, BLENDEDNET_CACHE_ARCHIVE]
+    for root in candidates:
+        if root is None or not root.exists():
+            continue
+        if root.is_file() and root.name.endswith((".tar.gz", ".tgz")):
+            return _extract(root, work_dir)
+        hits = sorted(root.rglob("manifest.json"))
+        if hits:
+            return hits[0].parent
+        archives = sorted(root.rglob("*.tar.gz")) if root.is_dir() else []
+        if archives:
+            return _extract(archives[0], work_dir)
+    raise SystemExit(f"no BlendedNet cache (manifest.json or .tar.gz) found; tried {candidates}. "
+                     f"Pass --data pointing at it.")
+
+
+def _extract(archive: Path, work_dir: Path) -> Path:
+    dest = work_dir / "blendednet_cache_extracted"
+    hits = sorted(dest.rglob("manifest.json")) if dest.exists() else []
+    if not hits:
+        print(f"extracting {archive} -> {dest}", flush=True)
+        dest.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive, "r:gz") as tf:
+            tf.extractall(dest)
+        hits = sorted(dest.rglob("manifest.json"))
+    if not hits:
+        raise SystemExit(f"{archive} extracted to {dest} but contains no manifest.json")
+    return hits[0].parent
 
 
 # --------------------------------------------------------------------------
-# LR schedule: linear warmup -> cosine decay, stepped per optimizer step
+# Data
 # --------------------------------------------------------------------------
-def make_lr_lambda(total_steps: int, warmup_steps: int):
-    def lr_lambda(step):
-        if step < warmup_steps:
-            return step / max(1, warmup_steps)
-        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
-        return 0.5 * (1.0 + math.cos(math.pi * min(progress, 1.0)))
-    return lr_lambda
-
-
-# --------------------------------------------------------------------------
-# Train / eval loops
-# --------------------------------------------------------------------------
-def run_epoch(model, loader, device, optimizer=None, amp=False, grad_clip=1.0,
-              pbar=None, phase="", const_weight=1.0):
-
-    train = optimizer is not None
-    model.train(mode=train)
-    total_loss, total_items = 0.0, 0
-    breakdown_sum = {}
-
-    for pos, geometry, condition, target, constants in loader:
-        pos, geometry, condition, target, constants = (
-            t.to(device, non_blocking=True)
-            for t in (pos, geometry, condition, target, constants)
-        )
-        cond_arg = condition if condition.shape[-1] > 0 else None
-
-        with torch.set_grad_enabled(train):
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
-                field_pred, const_pred = model(pos, geometry, cond_arg)
-                loss, breakdown = compute_loss(
-                    field_pred, target, const_pred, constants, const_weight
-                )
-
-        if train:
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-            optimizer.step()
-
-        bs = pos.shape[0]
-        total_loss += loss.item() * bs
-        total_items += bs
-        for k, v in breakdown.items():
-            breakdown_sum[k] = breakdown_sum.get(k, 0.0) + v * bs
-        if pbar is not None:
-            pbar.set_postfix_str(f"{phase} loss={loss.item():.4f}", refresh=False)
-            pbar.update(1)
-
-    avg = total_loss / total_items
-    avg_breakdown = {k: v / total_items for k, v in breakdown_sum.items()}
-    return avg, avg_breakdown
-
-
-def _nonzero_dim(size: int) -> int | None:
-    return size if size > 0 else None
-
-
-def main():
-    torch.manual_seed(SEED)
-    np.random.seed(SEED)
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    BLENDEDNET_CKPT_DIR.mkdir(parents=True, exist_ok=True)
-
-    cache_dir = ensure_cache(BLENDEDNET_CACHE_DIR, BLENDEDNET_CACHE_ARCHIVE)
-
-    # ---------------- data ----------------
+def make_datasets(cache_dir: Path, out_dir: Path):
     manifest = json.loads((cache_dir / "manifest.json").read_text())
-    rng = np.random.default_rng(SEED)
-    all_ids = list(manifest["case_ids"])
-    rng.shuffle(all_ids)
-    n_test = max(1, int(len(all_ids) * TEST_FRACTION))
-    n_val = max(1, int((len(all_ids) - n_test) * VAL_FRACTION))
-    test_ids = all_ids[:n_test]
-    val_ids = all_ids[n_test:n_test + n_val]
-    fit_ids = all_ids[n_test + n_val:]
+    ids = list(manifest["case_ids"])
+    np.random.default_rng(SEED).shuffle(ids)
+    n_test = max(1, int(len(ids) * TEST_FRACTION))
+    test_ids, train_ids = ids[:n_test], ids[n_test:]
 
-    fit_ds = BlendedNetDataset(cache_dir, case_ids=fit_ids)
-    val_ds = BlendedNetDataset(cache_dir, case_ids=val_ids, stats=fit_ds.stats)
-    test_ds = BlendedNetDataset(cache_dir, case_ids=test_ids, stats=fit_ds.stats)
-    np.savez(BLENDEDNET_CKPT_DIR / "norm_stats.npz", **fit_ds.stats)
-    print(f"data: fit={len(fit_ds)} val={len(val_ds)} test={len(test_ds)} "
-          f"num_points={manifest.get('num_points')} "
-          f"condition_keys={manifest.get('global_feat_keys')} "
-          f"const_keys={manifest.get('const_keys')}")
+    stats_path = out_dir / "norm_stats.npz"
+    if stats_path.exists():
+        stats = dict(np.load(stats_path))
+    else:
+        print(f"computing normalization stats over {len(train_ids)} train cases", flush=True)
+        stats = BlendedNetDataset(cache_dir, case_ids=train_ids).stats
+        np.savez(stats_path, **stats)
+    train = BlendedNetDataset(cache_dir, case_ids=train_ids, stats=stats)
+    test = BlendedNetDataset(cache_dir, case_ids=test_ids, stats=stats)
+    print(f"data: train={len(train)} test={len(test)} num_points={manifest.get('num_points')}", flush=True)
+    return train, test, stats
 
-    fit_loader = DataLoader(fit_ds, batch_size=BATCH_SIZE, shuffle=True,
-                             num_workers=NUM_WORKERS, drop_last=True, pin_memory=True)
-    val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False,
-                             num_workers=NUM_WORKERS, pin_memory=True)
-    test_loader = DataLoader(test_ds, batch_size=BATCH_SIZE, shuffle=False,
-                              num_workers=NUM_WORKERS, pin_memory=True)
 
-    sample_pos, sample_geom, sample_cond, sample_tgt, sample_const = fit_ds[0]
-    cond_dim = _nonzero_dim(sample_cond.shape[-1])
-    num_constants = _nonzero_dim(sample_const.shape[-1])
-    geom_dim = sample_geom.shape[-1]
-    out_channels = sample_tgt.shape[-1]
+def make_loader(ds, batch_size, shuffle, device):
+    return DataLoader(ds, batch_size=batch_size, shuffle=shuffle, drop_last=shuffle,
+                      num_workers=NUM_WORKERS, pin_memory=device.type == "cuda",
+                      persistent_workers=NUM_WORKERS > 0)
 
-    # ---------------- model ----------------
-    model = GeoTransolver(
-        space_dim=sample_pos.shape[-1],
-        geom_dim=geom_dim,
-        cond_dim=cond_dim,
-        out_channels=out_channels,
-        num_constants=num_constants,
-        dim=DIM,
-        depth=DEPTH,
-        heads=HEADS,
-        dim_head=DIM_HEAD,
-        num_slices=NUM_SLICES,
-        mlp_ratio=MLP_RATIO,
-        dropout=DROPOUT,
-        local_radii=LOCAL_RADII,
-        local_neighbors=LOCAL_NEIGHBORS,
-        local_hidden=LOCAL_HIDDEN,
-    ).to(device)
-    n_params = sum(p.numel() for p in model.parameters())
-    print(f"model: dim={DIM} depth={DEPTH} heads={HEADS} "
-          f"dim_head={DIM_HEAD} num_slices={NUM_SLICES} "
-          f"geom_dim={geom_dim} cond_dim={cond_dim} out_channels={out_channels} "
-          f"num_constants={num_constants} -> {n_params / 1e6:.1f}M params")
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
-    total_steps = EPOCHS * max(1, len(fit_loader))
-    warmup_steps = int(total_steps * WARMUP_FRAC)
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, make_lr_lambda(total_steps, warmup_steps))
-    amp_enabled = AMP and device.type == "cuda"
+def build_model(sample):
+    pos, geometry, condition, target, constants = sample
+    return GeoTransolver(
+        space_dim=pos.shape[-1], geom_dim=geometry.shape[-1],
+        cond_dim=condition.shape[-1] or None,
+        out_channels=target.shape[-1],
+        num_constants=constants.shape[-1] or None,
+        **MODEL_KWARGS,
+    )
 
-    start_epoch = 0
-    best_val = float("inf")
-    if RESUME is not None:
-        ckpt = torch.load(RESUME, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model"])
-        optimizer.load_state_dict(ckpt["optimizer"])
-        scheduler.load_state_dict(ckpt["scheduler"])
-        start_epoch = ckpt["epoch"] + 1
-        best_val = ckpt["best_val"]
-        tqdm.write(f"resumed from {RESUME} at epoch {start_epoch}, best_val={best_val:.4f}")
 
-    # ---------------- train ----------------
-    bar_fmt = "{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}{postfix}]"
-    for epoch in range(start_epoch, EPOCHS):
-        n_steps = len(fit_loader) + len(val_loader)
-        with tqdm(total=n_steps, desc=f"epoch {epoch}", mininterval=1.0, leave=True, bar_format=bar_fmt) as pbar:
-            train_loss, train_bd = run_epoch(
-                model, fit_loader, device, optimizer=optimizer, amp=amp_enabled,
-                grad_clip=GRAD_CLIP, pbar=pbar, phase="train", const_weight=CONST_LOSS_WEIGHT,
-            )
-            for _ in range(len(fit_loader)):
-                scheduler.step()
-            val_loss, val_bd = run_epoch(
-                model, val_loader, device, amp=amp_enabled, pbar=pbar, phase="val",
-                const_weight=CONST_LOSS_WEIGHT,
-            )
+# --------------------------------------------------------------------------
+# Loss / forward
+# --------------------------------------------------------------------------
+def forward_loss(model, batch, device):
+    pos, geometry, condition, target, constants = (t.to(device, non_blocking=True) for t in batch)
+    field_pred, const_pred = model(pos, geometry, condition if condition.shape[-1] > 0 else None)
+    loss = F.mse_loss(field_pred, target)
+    if const_pred is not None:
+        loss = loss + CONST_LOSS_WEIGHT * F.mse_loss(const_pred, constants)
+    return loss
 
-            is_best = val_loss < best_val
-            best_val = min(best_val, val_loss)
-            lr_now = scheduler.get_last_lr()[0]
-            pbar.set_postfix(lr=f"{lr_now:.1e}", train=f"{train_loss:.4f}", val=f"{val_loss:.4f}",
-                              best="*" if is_best else "")
-        if is_best:
-            tqdm.write(f"epoch {epoch}: new best val {val_loss:.4f} "
-                       f"(train {train_loss:.4f} {train_bd}, val {val_bd})")
 
-        ckpt = {
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(),
-            "epoch": epoch,
-            "best_val": best_val,
-            "manifest": manifest,
-            "cond_dim": cond_dim,
-            "num_constants": num_constants,
-            "out_channels": out_channels,
-            "geom_dim": geom_dim,
-        }
-        torch.save(ckpt, BLENDEDNET_CKPT_DIR / "last.pt")
-        if is_best:
-            torch.save(ckpt, BLENDEDNET_CKPT_DIR / "best.pt")
+# --------------------------------------------------------------------------
+# Evaluation: per-case relative L2 in physical units (like the official
+# script's surface / volume metrics), plus the aero constants if predicted.
+# --------------------------------------------------------------------------
+def rel_l2(pred, true, dim):
+    return np.linalg.norm(pred - true, axis=dim) / (np.linalg.norm(true, axis=dim) + 1e-12)
 
-    # ---------------- final held-out test evaluation ----------------
-    best = torch.load(BLENDEDNET_CKPT_DIR / "best.pt", map_location=device, weights_only=False)
-    model.load_state_dict(best["model"])
-    with tqdm(total=len(test_loader), desc="test", mininterval=1.0, leave=True, bar_format=bar_fmt) as pbar:
-        test_loss, test_bd = run_epoch(
-            model, test_loader, device, amp=amp_enabled, pbar=pbar, phase="test",
-            const_weight=CONST_LOSS_WEIGHT,
-        )
-    tqdm.write(f"final test (best checkpoint, epoch {best['epoch']}): loss {test_loss:.4f} {test_bd}")
+
+@torch.no_grad()
+def evaluate(model, loader, stats, device, amp):
+    model.eval()
+    field_l2, const_pred_all, const_true_all = [], [], []
+    for batch in tqdm(loader, desc="eval", leave=False):
+        pos, geometry, condition, target, constants = (t.to(device, non_blocking=True) for t in batch)
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=amp):
+            field_pred, const_pred = model(pos, geometry, condition if condition.shape[-1] > 0 else None)
+        pred = field_pred.float().cpu().numpy() * stats["target_std"] + stats["target_mean"]
+        true = target.cpu().numpy() * stats["target_std"] + stats["target_mean"]
+        field_l2.append(rel_l2(pred, true, dim=1))                       # (B, F), per case per field
+        if const_pred is not None:
+            const_pred_all.append(const_pred.float().cpu().numpy() * stats["const_std"] + stats["const_mean"])
+            const_true_all.append(constants.cpu().numpy() * stats["const_std"] + stats["const_mean"])
+
+    field_l2 = np.concatenate(field_l2).mean(0)
+    metrics = {name: float(v) for name, v in zip(FIELD_NAMES, field_l2)}
+    metrics["surface"] = float(field_l2.mean())
+    if const_pred_all:
+        cp_, ct_ = np.concatenate(const_pred_all), np.concatenate(const_true_all)
+        for i, name in enumerate(CONST_NAMES[: ct_.shape[1]]):
+            metrics[f"{name}_rel"] = float(np.mean(np.abs(cp_[:, i] - ct_[:, i]) / (np.abs(ct_[:, i]) + 1e-12)))
+            metrics[f"{name}_rho"] = float(spearmanr(ct_[:, i], cp_[:, i])[0])
+    return metrics
+
+
+def report(metrics):
+    print("  ".join(f"{k} {v:.4f}" for k, v in metrics.items()), flush=True)
+
+
+# --------------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", type=Path, help="cache dir, its parent, or blendednet_cache.tar.gz "
+                                                   "(default: search /kaggle/input, then config.py paths)")
+    parser.add_argument("--out", type=Path, default=None,
+                        help="checkpoint dir (default: /kaggle/working/checkpoints_blendednet on Kaggle)")
+    parser.add_argument("--epochs", type=int, default=EPOCHS)
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--init", type=Path)
+    parser.add_argument("--lr", type=float, default=LR)
+    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--evaluate", action="store_true")
+    parser.add_argument("--amp", action="store_true")
+    args = parser.parse_args()
+
+    on_kaggle = KAGGLE_WORKING.exists()
+    work_dir = KAGGLE_WORKING if on_kaggle else Path(".")
+    out_dir = args.out or (KAGGLE_WORKING / "checkpoints_blendednet" if on_kaggle else BLENDEDNET_CKPT_DIR)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    torch.manual_seed(SEED)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    cache_dir = find_cache(args.data, work_dir)
+    print(f"cache: {cache_dir}  out: {out_dir}", flush=True)
+    train_ds, test_ds, stats = make_datasets(cache_dir, out_dir)
+    train_loader = make_loader(train_ds, args.batch_size, True, device)
+    test_loader = make_loader(test_ds, args.batch_size, False, device)
+
+    model = build_model(train_ds[0]).to(device)
+    print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters on {device}")
+    last = out_dir / "last.pt"
+    amp = args.amp and device.type == "cuda"
+
+    if args.evaluate:
+        model.load_state_dict(torch.load(last, map_location=device)["model"])
+        report(evaluate(model, test_loader, stats, device, amp))
+        return
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer, max_lr=args.lr, total_steps=(len(train_loader) + 1) * args.epochs, final_div_factor=1000.0)
+    scaler = torch.amp.GradScaler("cuda", enabled=amp)
+
+    def step(batch):
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=amp):
+            loss = forward_loss(model, batch, device)
+        scaler.scale(loss).backward()
+        scale_before = scaler.get_scale()
+        scaler.step(optimizer)
+        scaler.update()
+        if scaler.get_scale() >= scale_before:   # skip the schedule on fp16-overflow steps
+            scheduler.step()
+        return loss.detach()
+
+    if args.benchmark:
+        model.train()
+        batches = []
+        for batch in train_loader:
+            batches.append(batch)
+            if len(batches) == 25:
+                break
+        for batch in batches[:5]:
+            step(batch)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+        start = time.time()
+        for batch in batches[5:]:
+            loss = step(batch)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        seconds = (time.time() - start) / len(batches[5:])
+        n = len(train_loader)
+        print(f"last loss {loss.item():.4f}  loss scale {scaler.get_scale():.0f}")
+        print(f"{seconds:.3f} s/step  {seconds * n / 60:.1f} min/epoch  "
+              f"{seconds * n * args.epochs / 3600:.1f} h for {args.epochs} epochs")
+        if device.type == "cuda":
+            print(f"peak GPU memory {torch.cuda.max_memory_allocated() / 1e9:.2f} GB")
+        return
+
+    first = 0
+    if last.exists():
+        state = torch.load(last, map_location=device)
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        scaler.load_state_dict(state["scaler"])
+        first = state["epoch"] + 1
+        print(f"resuming at epoch {first}")
+    elif args.init:
+        model.load_state_dict(torch.load(args.init, map_location=device)["model"])
+        print(f"starting from the weights in {args.init}")
+
+    for epoch in range(first, args.epochs):
+        model.train()
+        torch.manual_seed(SEED * 100003 + epoch)   # reproducible shuffle order per epoch when resuming
+        total = 0.0
+        with tqdm(train_loader, desc=f"epoch {epoch}", leave=True) as pbar:
+            for count, batch in enumerate(pbar, 1):
+                total += step(batch).item()
+                pbar.set_postfix(loss=f"{total / count:.5f}", refresh=False)
+        temporary = last.with_suffix(".tmp")
+        torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
+                        scheduler=scheduler.state_dict(), scaler=scaler.state_dict(), epoch=epoch), temporary)
+        temporary.replace(last)
+        if (epoch + 1) % EVAL_EVERY == 0 or epoch == args.epochs - 1:
+            report(evaluate(model, test_loader, stats, device, amp))
 
 
 if __name__ == "__main__":
