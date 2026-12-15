@@ -267,7 +267,8 @@ class BlendedNetDataset(Dataset):
         pos = pos - pos.mean(0, keepdims=True)          # center per-case
         scale = np.linalg.norm(pos, axis=-1).max() + 1e-8
         pos = pos / scale                                # unit-sphere-normalize shape
-        geometry = (geometry - self.stats["geom_mean"]) / self.stats["geom_std"]
+        if "geom_mean" in self.stats:        # older stats files left the normals raw
+            geometry = (geometry - self.stats["geom_mean"]) / self.stats["geom_std"]
         condition = (condition - self.stats["cond_mean"]) / self.stats["cond_std"]
         return (pos.astype(np.float32), geometry.astype(np.float32), condition.astype(np.float32))
 

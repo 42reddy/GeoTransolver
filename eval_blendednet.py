@@ -103,7 +103,7 @@ def time_inference(model, ds, device, amp, n=20):
         forward(model, pos[None], geom[None], cond[None], device, amp)
         if device.type == "cuda":
             torch.cuda.synchronize()
-        if i >= 3:                                   # first calls = warmup
+        if i >= min(3, len(items) - 1):              # first calls = warmup
             times.append(time.perf_counter() - t0)
     return float(np.mean(times) * 1000)
 
@@ -353,6 +353,14 @@ def build_showcase(model, ds, res, manifest, S, args, device, zip_path, out_dir)
 
 
 # --------------------------------------------------------------------------
+def legacy_test_ids(manifest, seed=0, test_fraction=0.1):
+    """Caches built before train/test ids were stored: the original train_blendednet.py
+    held out the first 10% of a seed-0 shuffle of case_ids. Reproduce that exactly."""
+    ids = list(manifest["case_ids"])
+    np.random.default_rng(seed).shuffle(ids)
+    return ids[:max(1, int(len(ids) * test_fraction))]
+
+
 def default_zip():
     for d in (Path("/tmp/blendednet_raw"), BLENDEDNET_RAW_DIR, Path("/kaggle/temp/blendednet_raw")):
         z = d / "BlendedNet_Dataset_Released.zip"
@@ -383,12 +391,17 @@ def main():
 
     cache_dir = find_cache(args.data, KAGGLE_WORKING if on_kaggle else Path("."))
     manifest = json.loads((cache_dir / "manifest.json").read_text())
-    if not manifest.get("train_ids") or not manifest.get("test_ids") or not (cache_dir / "stats.npz").exists():
-        raise SystemExit(f"{cache_dir} is not a cache built by the current blendednet_dataset.py "
-                         f"(manifest keys: {sorted(manifest)}; stats.npz present: {(cache_dir / 'stats.npz').exists()}). "
-                         f"Re-run blendednet_dataset.py from the up-to-date repo, or pass --data to the right cache.")
-    train_ds =BlendedNetDataset(cache_dir, case_ids=manifest["train_ids"][:1])        # stats from cache stats.npz
-    test_ds = BlendedNetDataset(cache_dir, case_ids=manifest["test_ids"], stats=train_ds.stats)
+    # Stats: the checkpoint's own norm_stats.npz is what the model was trained with (cache stats.npz as fallback).
+    stats_path = ckpt_dir / "norm_stats.npz"
+    if not stats_path.exists():
+        stats_path = cache_dir / "stats.npz"
+    if not stats_path.exists():
+        raise SystemExit(f"no norm_stats.npz in {ckpt_dir} (written by train_blendednet.py) and no stats.npz in the cache")
+    stats = dict(np.load(stats_path))
+    test_ids = manifest.get("test_ids") or legacy_test_ids(manifest)
+    print(f"stats: {stats_path}   test split: {'cache manifest' if manifest.get('test_ids') else 'legacy seeded 90/10 split'}"
+          f" ({len(test_ids)} cases)")
+    test_ds = BlendedNetDataset(cache_dir, case_ids=test_ids, stats=stats)
 
     model = build_model(test_ds[0]).to(device)
     state = torch.load(ckpt_dir / args.ckpt, map_location=device, weights_only=False)
