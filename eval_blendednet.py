@@ -383,7 +383,11 @@ def main():
 
     cache_dir = find_cache(args.data, KAGGLE_WORKING if on_kaggle else Path("."))
     manifest = json.loads((cache_dir / "manifest.json").read_text())
-    train_ds = BlendedNetDataset(cache_dir, case_ids=manifest["train_ids"][:1])        # stats from cache stats.npz
+    if not manifest.get("train_ids") or not manifest.get("test_ids") or not (cache_dir / "stats.npz").exists():
+        raise SystemExit(f"{cache_dir} is not a cache built by the current blendednet_dataset.py "
+                         f"(manifest keys: {sorted(manifest)}; stats.npz present: {(cache_dir / 'stats.npz').exists()}). "
+                         f"Re-run blendednet_dataset.py from the up-to-date repo, or pass --data to the right cache.")
+    train_ds =BlendedNetDataset(cache_dir, case_ids=manifest["train_ids"][:1])        # stats from cache stats.npz
     test_ds = BlendedNetDataset(cache_dir, case_ids=manifest["test_ids"], stats=train_ds.stats)
 
     model = build_model(test_ds[0]).to(device)
